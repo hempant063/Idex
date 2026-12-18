@@ -1,3 +1,7 @@
-numpy
-matplotlib
-scikit-learn
+streamlit>=1.36
+torch>=2.1
+torchvision>=0.16
+opencv-python-headless>=4.8   # includes SIFT (cv2.SIFT_create)
+numpy>=1.24
+Pillow>=10.0
+pandas>=2.0
