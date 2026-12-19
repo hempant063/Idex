@@ -48,6 +48,8 @@ def to_gray(img_rgb: np.ndarray, clahe: bool = True) -> np.ndarray:
     if clahe:
         g = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(g)
     return g
+
+
 def homography_from_4(src, dst):
     """Exact 3x3 homography from 4 point pairs (pure numpy, no OpenCV)."""
     A, b = [], []
@@ -56,6 +58,7 @@ def homography_from_4(src, dst):
         A.append([0, 0, 0, x, y, 1, -v * x, -v * y]); b.append(v)
     h = np.linalg.solve(np.array(A), np.array(b))
     return np.append(h, 1.0).reshape(3, 3)
+
 
 # --------------------------------------------------------------------------- #
 # 1. SIFT (ASIFT-style) + RANSAC homography
@@ -90,9 +93,9 @@ def _rootsift(d: np.ndarray) -> np.ndarray:
 
 
 def sift_locate(query_rgb, map_rgb, ratio=0.78, min_inliers=10, ransac_px=6.0,
-                map_max_side=3000, use_tilts=True, clahe=True) -> dict:
+                map_max_side=3000, use_tilts=True, clahe=True, point_xy=None) -> dict:
     m_img, s = limit_size(map_rgb, map_max_side)
-    q_img, _ = limit_size(query_rgb, 700)
+    q_img, qs = limit_size(query_rgb, 700)
     mg, qg = to_gray(m_img, clahe), to_gray(q_img, clahe)
 
     # map features (single, un-warped view)
@@ -134,19 +137,39 @@ def sift_locate(query_rgb, map_rgb, ratio=0.78, min_inliers=10, ransac_px=6.0,
     if H is None:
         return dict(method="SIFT", found=False, n_good=len(good), message="RANSAC failed.")
     inl = int(mask.sum())
+    keep = mask.ravel() > 0
+    inl_pts = dst[keep].reshape(-1, 2)                  # matched points on the map (inliers only)
+    if len(inl_pts) == 0:
+        return dict(method="SIFT", found=False, n_good=len(good), message="No inliers.")
 
+    warn = ""
+    if point_xy is not None:
+        # project the user's chosen point (query pixels) through the homography
+        pq = np.float32([[[point_xy[0] * qs, point_xy[1] * qs]]])
+        cx, cy = cv2.perspectiveTransform(pq, H)[0, 0]
+        src_in = src[keep].reshape(-1, 2)
+        near = float(np.min(np.hypot(src_in[:, 0] - pq[0, 0, 0], src_in[:, 1] - pq[0, 0, 1])))
+        if near > 0.35 * max(q_img.shape[:2]):
+            warn = " (chosen point is far from any matched feature, so less reliable)"
+    else:
+        # no point chosen: median of the inlier points (robust, sits on real evidence)
+        cx, cy = np.median(inl_pts, axis=0)
+    inside = 0 <= cx < mg.shape[1] and 0 <= cy < mg.shape[0]
+
+    # sanity check on the homography footprint (used only for validation, not drawn)
     h, w = q_img.shape[:2]
-    poly = cv2.perspectiveTransform(np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2), H)
-    center = cv2.perspectiveTransform(np.float32([[[w / 2, h / 2]]]), H)[0, 0]
-    area = cv2.contourArea(poly)
-    frac = area / float(mg.shape[0] * mg.shape[1])
-    valid = cv2.isContourConvex(poly.astype(np.float32)) and 1e-5 < frac < 0.8
-    found = inl >= min_inliers and valid
-    poly = poly.reshape(4, 2) / s
-    return dict(method="SIFT", found=bool(found), x=float(center[0] / s), y=float(center[1] / s),
-                poly=poly, inliers=inl, n_good=len(good),
-                message="OK" if found else
-                f"Rejected: {inl} inliers (need {min_inliers}), geometry {'valid' if valid else 'invalid'}.")
+    poly = cv2.perspectiveTransform(
+        np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2), H)
+    frac = cv2.contourArea(poly) / float(mg.shape[0] * mg.shape[1])
+    valid = cv2.isContourConvex(poly.astype(np.float32)) and 1e-5 < frac < 0.5
+
+    found = bool(inl >= min_inliers and valid and inside)
+    return dict(method="SIFT", found=found, x=float(cx / s), y=float(cy / s),
+                inliers=inl, n_good=len(good),
+                message=("OK" + warn) if found else
+                f"Rejected: {inl} inliers (need {min_inliers}), "
+                f"geometry {'valid' if valid else 'invalid'}, "
+                f"point {'inside' if inside else 'outside'} map.")
 
 
 # --------------------------------------------------------------------------- #
@@ -233,7 +256,7 @@ class DeepLocator:
         return idx
 
     @torch.no_grad()
-    def locate(self, index: MapIndex, qraw: torch.Tensor, topk=3, z_thresh=5.0) -> dict:
+    def locate(self, index: MapIndex, qraw: torch.Tensor, topk=1, z_thresh=5.0) -> dict:
         Hb, Wb = index.base_shape
         short = min(Hb, Wb)
         heat = np.full((Hb, Wb), -1e9, np.float32)

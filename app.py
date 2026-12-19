@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageOps
+from streamlit_image_coordinates import streamlit_image_coordinates
 
 from locator import DeepLocator, make_synthetic_query, sift_locate
 
@@ -69,14 +70,28 @@ def get_index():
     return st.session_state["idx"]
 
 
-def run(queries):
-    """Run enabled methods; queries is a list of RGB arrays. Returns dict method -> result."""
+def crop_around(img, x, y, frac):
+    """Square patch centred on (x, y); reflect-padded if it runs off the image edge."""
+    h, w = img.shape[:2]
+    side = max(32, int(frac * min(h, w)))
+    r = side // 2
+    p = cv2.copyMakeBorder(img, r, r, r, r, cv2.BORDER_REFLECT)
+    cx, cy = int(x) + r, int(y) + r
+    return p[cy - r: cy - r + side, cx - r: cx - r + side]
+
+
+def run(queries, points=None, patch_frac=0.3):
+    """Run enabled methods. queries: list of RGB arrays; points: matching list of (x, y) or None."""
+    points = points or [None] * len(queries)
     res = {}
     if use_sift:
         t = time.time()
         best = None
-        for q in queries:
-            r = sift_locate(q, map_rgb, ratio, min_inl, map_max_side=3000, use_tilts=tilts, clahe=clahe)
+        for q, p in zip(queries, points):
+            kw = dict(map_max_side=3000, use_tilts=tilts, clahe=clahe)
+            if p is not None:
+                kw["point_xy"] = p          # needs the updated sift_locate in locator.py
+            r = sift_locate(q, map_rgb, ratio, min_inl, **kw)
             if best is None or r.get("inliers", 0) > best.get("inliers", 0):
                 best = r
         best["time"] = time.time() - t
@@ -85,8 +100,10 @@ def run(queries):
         t = time.time()
         d = get_deep()
         idx = get_index()
-        q = d.query_descriptors(queries, rot_step=rot_step, n_persp=n_persp)
-        r = d.locate(idx, q, z_thresh=z_thr)
+        patches = [crop_around(q, *p, patch_frac) if p is not None else q
+                   for q, p in zip(queries, points)]
+        qd = d.query_descriptors(patches, rot_step=rot_step, n_persp=n_persp)
+        r = d.locate(idx, qd, z_thresh=z_thr)
         r["time"] = time.time() - t
         res["Deep"] = r
     return res
@@ -99,21 +116,22 @@ def annotate(res, truth=None):
         x, y = map(int, truth)
         cv2.drawMarker(img, (x, y), (0, 128, 255), cv2.MARKER_CROSS, 8 * t, t)
         cv2.circle(img, (x, y), 5 * t, (0, 128, 255), t)
-    r = res.get("SIFT")
-    if r and "poly" in r:
-        col = (0, 255, 0) if r["found"] else (150, 150, 150)
-        cv2.polylines(img, [r["poly"].astype(np.int32).reshape(-1, 1, 2)], True, col, t)
-        cv2.circle(img, (int(r["x"]), int(r["y"])), 4 * t, col, -1)
-    r = res.get("Deep")
-    if r and "peaks" in r:
-        for i, p in enumerate(r["peaks"]):
-            col = (255, 0, 0) if i == 0 and r["found"] else (255, 220, 0)
-            s = int(p["size"] / 2)
-            cv2.rectangle(img, (int(p["x"]) - s, int(p["y"]) - s), (int(p["x"]) + s, int(p["y"]) + s),
-                          col, t if i == 0 else max(1, t // 2))
-            cv2.circle(img, (int(p["x"]), int(p["y"])), 4 * t, col, -1)
-            cv2.putText(img, f"#{i + 1}", (int(p["x"]) + 6 * t, int(p["y"]) - 6 * t),
-                        cv2.FONT_HERSHEY_SIMPLEX, t * 0.6, col, t)
+
+    # ONE answer: SIFT if confident, else Deep if confident, else Deep guess in orange
+    best = None
+    for name in ("SIFT", "Deep"):
+        r = res.get(name)
+        if r and r.get("found"):
+            best = (r, (255, 0, 0))          # red = confident match
+            break
+    if best is None and res.get("Deep") and "x" in res["Deep"]:
+        best = (res["Deep"], (255, 165, 0))  # orange = low confidence
+
+    if best:
+        r, col = best
+        x, y = int(r["x"]), int(r["y"])
+        cv2.circle(img, (x, y), 10 * t, col, t)
+        cv2.circle(img, (x, y), 3 * t, col, -1)
     return img
 
 
@@ -151,11 +169,37 @@ with tab_find:
         st.image(map_rgb, caption="Map", use_container_width=True)
     else:
         queries = [load(f) for f in query_files]
-        cols = st.columns(min(4, len(queries)))
-        for c, q, f in zip(cols, queries, query_files):
-            c.image(q, caption=f.name, use_container_width=True)
+        names = [f.name for f in query_files]
+        pts = st.session_state.setdefault("pts", {})   # image name -> (x, y) in image pixels
+
+        st.markdown("**1. Click the exact spot you want to find on the map** "
+                    "(optional: with no click, the whole image is used)")
+        pick = st.selectbox("Image to pick a point on", names) if len(names) > 1 else names[0]
+        img = queries[names.index(pick)]
+        patch_pct = st.slider("Patch size around the point (% of image short side)", 5, 100, 30)
+
+        disp = img.copy()
+        if pick in pts:
+            tt = max(2, max(img.shape[:2]) // 200)
+            px, py = map(int, pts[pick])
+            cv2.drawMarker(disp, (px, py), (255, 0, 0), cv2.MARKER_CROSS, 10 * tt, tt)
+            r_ = int(patch_pct / 100 * min(img.shape[:2]) / 2)
+            cv2.rectangle(disp, (px - r_, py - r_), (px + r_, py + r_), (255, 0, 0), max(1, tt // 2))
+        click = streamlit_image_coordinates(disp, width=min(700, img.shape[1]), key=f"click_{pick}")
+        if click:
+            sc = img.shape[1] / click["width"]
+            new = (click["x"] * sc, click["y"] * sc)
+            if pts.get(pick) != new:
+                pts[pick] = new
+                st.rerun()
+        if pick in pts:
+            st.caption(f"Chosen point in {pick}: row {round(pts[pick][1])}, col {round(pts[pick][0])}")
+            if st.button("Clear point"):
+                pts.pop(pick)
+                st.rerun()
+
         if st.button("Locate", type="primary"):
-            res = run(queries)
+            res = run(queries, [pts.get(n) for n in names], patch_pct / 100)
             st.subheader("Result")
             st.dataframe(summary_rows(res), hide_index=True, use_container_width=True)
             for name, r in res.items():
@@ -165,7 +209,7 @@ with tab_find:
                 else:
                     st.warning(f"**{name}**: not confidently found — {r.get('message','')}")
             st.image(annotate(res), use_container_width=True,
-                     caption="Green = SIFT footprint · Red box = best deep match · Yellow = runners-up")
+                     caption="Red = confident match (SIFT preferred, else Deep) · Orange = low-confidence best guess")
             if "Deep" in res and "heat" in res["Deep"]:
                 st.image(heat_overlay(res["Deep"]), use_container_width=True,
                          caption="Deep-feature similarity heat-map (red = most similar)")
@@ -175,7 +219,7 @@ with tab_test:
              "viewing angle, blur, brightness), and checks whether the methods find where it came from. "
              "A *hit* means the prediction is within half the patch size of the truth.")
     c1, c2, c3 = st.columns(3)
-    patch_pct = c1.slider("Patch size (% of map short side)", 8, 35, 15)
+    test_pct = c1.slider("Patch size (% of map short side)", 8, 35, 15)
     angle = c1.slider("Max rotation (°)", 0, 180, 60)
     persp = c2.slider("Perspective distortion", 0.0, 0.35, 0.12, 0.01)
     blur = c2.slider("Blur σ", 0.0, 4.0, 1.0, 0.5)
@@ -185,7 +229,7 @@ with tab_test:
 
     if st.button("Run self-test"):
         rng = np.random.default_rng(int(seed))
-        size = int(patch_pct / 100 * min(H, W))
+        size = int(test_pct / 100 * min(H, W))
         rows, first = [], None
         prog = st.progress(0.0)
         for i in range(trials):
@@ -212,11 +256,11 @@ st.divider()
 with st.expander("How to read the results / limitations"):
     st.markdown("""
 * **Coordinates** are in the *original* map image: `row` = pixels from the top, `col` = pixels from the left.
-* **SIFT** gives a precise answer (with the footprint of your picture on the map) when enough local
-  features match. Treat it as reliable when inliers ≳ 15.
+* **Choosing a point:** click a distinctive spot (summit, ridge junction) on your mountain image. SIFT maps
+  that point onto the map through the whole-image alignment; Deep searches for a patch centred on it.
+* **SIFT** is reliable when inliers ≳ 15 and the point lies inside the map.
 * **Deep** always returns a best guess, so look at the **z-score** and the heat-map: a single sharp red
   blob is convincing; a smear is not.
-* A ground-level photo of Everest and a top-down map share very little appearance, so neither method can
-  be *guaranteed* to link them. Best results come from query images that show the mountain from a similar
-  viewpoint to the map (satellite / shaded relief / oblique render). Uploading several views helps the deep method.
+* A ground-level photo and a top-down map share little appearance, so neither method can be *guaranteed*
+  to link them. Several views of the same mountain help the deep method.
 """)
